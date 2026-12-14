@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -33,7 +33,15 @@ impl Kind {
     }
     fn exe(self) -> &'static str { if self == Kind::Antigravity { "agy" } else { self.id() } }
     /// Most parallel requests worth running: each is a process (or a session in one) on the user's subscription.
-    pub fn max_parallel(self) -> usize { match self { Kind::Codex => 2, _ => 2 } }
+    /// Defaults to 4 (so translation, deep read, and Q&A can run concurrently); overridable via SIP_AGENT_MAX_PARALLEL (1..=8).
+    pub fn max_parallel(self) -> usize {
+        if let Ok(raw) = std::env::var("SIP_AGENT_MAX_PARALLEL") {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                return n.clamp(1, 8);
+            }
+        }
+        4
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -339,16 +347,24 @@ pub fn display(kind: Kind) -> &'static str {
 
 const IDLE: Duration = Duration::from_secs(240);
 /// How long a request waits for a free process before saying the agent is busy.
-const BUSY_WAIT: Duration = Duration::from_secs(90);
+const BUSY_WAIT: Duration = Duration::from_secs(180);
 /// Claude Code keeps the conversation in one process; after this many requests it is restarted so old turns
 /// don't pile up in every new request.
 const CLAUDE_TURNS: u32 = 6;
 
 enum Conn { Claude(ClaudeConn), Codex(Codex), Acp(Acp) }
 
-struct Pooled { kind: Kind, key: String, conn: Conn, idle_since: Instant, turns: u32 }
+/// RAII guard for a busy slot: ensures the concurrency counter is always released even if a task is cancelled/dropped.
+struct BusyGuard { counter: Arc<AtomicUsize> }
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        let _ = self.counter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
+    }
+}
 
-struct Pool { idle: Mutex<Vec<Pooled>>, busy: Mutex<HashMap<Kind, usize>> }
+struct Pooled { kind: Kind, key: String, conn: Conn, idle_since: Instant, turns: u32, _busy: Option<BusyGuard> }
+
+struct Pool { idle: Mutex<Vec<Pooled>>, busy: HashMap<Kind, Arc<AtomicUsize>> }
 
 static POOL: once_cell::sync::Lazy<Pool> = once_cell::sync::Lazy::new(|| {
     tokio::spawn(async {
@@ -358,57 +374,63 @@ static POOL: once_cell::sync::Lazy<Pool> = once_cell::sync::Lazy::new(|| {
             for p in stale { p.conn.close().await; }
         }
     });
-    Pool { idle: Mutex::new(Vec::new()), busy: Mutex::new(HashMap::new()) }
+    let mut busy = HashMap::new();
+    for k in Kind::ALL { busy.insert(k, Arc::new(AtomicUsize::new(0))); }
+    Pool { idle: Mutex::new(Vec::new()), busy }
 });
 
 impl Pool {
+    fn counter(&self, kind: Kind) -> Arc<AtomicUsize> {
+        Arc::clone(self.busy.get(&kind).expect("all kinds registered"))
+    }
+
     async fn take(&self, kind: Kind, path: &Path, system: &str, model: Option<&str>, cancel: &AtomicBool) -> Result<Pooled> {
         // Claude Code's system prompt is fixed per process; the others take it per request.
         let key = if kind == Kind::Claude { format!("{}|{}", model.unwrap_or(""), crate::model::short_hash(system, 16)) } else { String::new() };
         let waiting = Instant::now();
-        loop {
+        let counter = self.counter(kind);
+        let guard = loop {
             // Every process of this kind is busy (a long translation, say): wait a while, never forever.
             if cancel.load(Ordering::Relaxed) { return Err(anyhow!("已取消")); }
             if waiting.elapsed() > BUSY_WAIT { return Err(anyhow!("{} 正忙（可能在翻译整集），请稍后再试", display(kind))); }
             {
                 let mut idle = self.idle.lock().await;
                 if let Some(i) = idle.iter().position(|p| p.kind == kind && p.key == key) {
-                    let p = idle.remove(i);
-                    *self.busy.lock().await.entry(kind).or_default() += 1;
+                    let mut p = idle.remove(i);
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    p._busy = Some(BusyGuard { counter });
                     return Ok(p);
                 }
-                let busy = *self.busy.lock().await.get(&kind).unwrap_or(&0);
+                let busy = counter.load(Ordering::SeqCst);
                 if busy < kind.max_parallel() {
                     // A warm process of the same kind with another system prompt makes room for this one.
                     if let Some(i) = idle.iter().position(|p| p.kind == kind) { let old = idle.remove(i); drop(idle); old.conn.close().await; }
-                    *self.busy.lock().await.entry(kind).or_default() += 1;
-                    break;
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    break BusyGuard { counter };
                 }
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
-        }
+        };
         let conn = match kind {
             Kind::Claude => ClaudeConn::start(path, system, model).await.map(Conn::Claude),
             Kind::Codex => Codex::start(path).await.map(Conn::Codex),
             _ => Acp::start(kind, path).await.map(Conn::Acp),
         };
         match conn {
-            Ok(conn) => Ok(Pooled { kind, key, conn, idle_since: Instant::now(), turns: 0 }),
-            Err(e) => { self.release(kind).await; Err(e) }
+            Ok(conn) => Ok(Pooled { kind, key, conn, idle_since: Instant::now(), turns: 0, _busy: Some(guard) }),
+            Err(e) => Err(e), // guard drops automatically and releases the busy slot
         }
     }
 
-    async fn release(&self, kind: Kind) { if let Some(n) = self.busy.lock().await.get_mut(&kind) { *n = n.saturating_sub(1); } }
-
     async fn give_back(&self, mut p: Pooled, ok: bool) {
-        self.release(p.kind).await;
+        p._busy = None; // release busy slot immediately
         p.turns += 1;
         if !ok || !p.conn.alive() || (p.kind == Kind::Claude && p.turns >= CLAUDE_TURNS) { p.conn.close().await; return; }
         p.idle_since = Instant::now();
+        let max_idle = p.kind.max_parallel().min(4);
         let mut idle = self.idle.lock().await;
         idle.push(p);
-        // At most two warm processes per kind.
-        while idle.iter().filter(|x| x.kind == idle.last().unwrap().kind).count() > 2 { let i = idle.iter().position(|x| x.kind == idle.last().unwrap().kind).unwrap(); let old = idle.remove(i); old.conn.close_now(); }
+        while idle.iter().filter(|x| x.kind == idle.last().unwrap().kind).count() > max_idle { let i = idle.iter().position(|x| x.kind == idle.last().unwrap().kind).unwrap(); let old = idle.remove(i); old.conn.close_now(); }
     }
 }
 
